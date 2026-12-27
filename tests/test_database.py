@@ -920,6 +920,14 @@ BA_DEF_ BO_ "VFrameFormat" ENUM "StandardCAN","ExtendedCAN","J1939PG";
                                     encoded_message)
         self.assertEqual(decoded, decoded_message)
 
+    def test_encode_large_scaled_integer(self):
+        signal = Signal('Counter', 0, 64, conversion=BaseConversion.factory(scale=3))
+        message = Message(1, 'Count', 8, [signal])
+        raw = 2**60 + 1
+        encoded = message.encode({'Counter': raw * 3 + 1})
+        self.assertEqual(encoded, raw.to_bytes(8, 'little'))
+        self.assertEqual(message.decode(encoded), {'Counter': raw * 3})
+
     def test_encode_decode_no_scaling(self):
         """Encode and decode a message without scaling the signal values.
 
@@ -2454,6 +2462,46 @@ BO_ 100 Msg: 2 Node
         self.assertEqual({number: str(name)
                           for number, name in reloaded_signal.choices.items()},
                          choices)
+
+    def test_as_sym_string_quotes_in_names(self):
+        # Different definitions of the same signal exercise both Sig and Var.
+        sym = r'''FormatVersion=6.0 // Do not edit this line!
+Title="Roundtrip"
+{SIGNALS}
+Sig="Wheel\"R" unsigned 8
+{SENDRECEIVE}
+["Axle\"R"]
+ID=100h
+Len=1
+Sig="Wheel\"R" 0
+["Status"]
+ID=101h
+Len=2
+Mux="Mode\"R" 0,8 1h
+Var="Wheel\"R" signed 8,8
+'''
+        db = cantools.database.load_string(sym, 'sym')
+        reloaded = cantools.database.load_string(db.as_sym_string(), 'sym')
+        self.assertEqual(reloaded.get_message_by_name('Axle"R').decode(b'\xfc'),
+                         {'Wheel"R': 252})
+        self.assertEqual(reloaded.get_message_by_name('Status').decode(b'\x01\xfc'),
+                         {'Mode"R': 1, 'Wheel"R': -4})
+
+    def test_as_sym_string_quotes_in_signal_name_with_choices(self):
+        # The generated enum names would collide after replacing quotes.
+        signals = [
+            Signal(name='"Door"', start=0, length=8,
+                   conversion=BaseConversion.factory(choices={1: 'Open'})),
+            Signal(name='_Door_', start=8, length=8,
+                   conversion=BaseConversion.factory(choices={1: 'Locked'})),
+        ]
+        message = Message(frame_id=0x100, name='Msg', length=2, signals=signals)
+        db = cantools.database.Database(messages=[message])
+
+        reloaded = cantools.database.load_string(db.as_sym_string(), 'sym')
+        decoded = reloaded.get_message_by_name('Msg').decode(b'\x01\x01')
+        self.assertEqual(str(decoded['"Door"']), 'Open')
+        self.assertEqual(str(decoded['_Door_']), 'Locked')
 
     def test_as_sym_string_dbc_multiline_comment(self):
         db = cantools.database.load_file('tests/files/dbc/abs.dbc')
@@ -7525,6 +7573,40 @@ BO_ 287 Message01: 1 Vector__XXX
             str(cm.exception),
             'ARXML: "Expected 1 denominator value for linear scaling, but got 0."')
 
+    def test_arxml_scaling_in_network_representation(self):
+        xml = Path('tests/files/arxml/system-float-values.arxml').read_text(encoding='utf-8')
+        xml = xml.replace('<V>1.0</V>', '<V>0.5</V>').replace('<DISPLAY-NAME>NoUnit<', '<DISPLAY-NAME>rpm<')
+        # only the I-signals refer to the compu methods
+        xml = re.sub(r'(?s)<PHYSICAL-PROPS>.*?</PHYSICAL-PROPS>', '', xml)
+        variants = {
+            'system signal without properties': xml,
+            'no system signal': re.sub('<SYSTEM-SIGNAL-REF .*?</SYSTEM-SIGNAL-REF>', '', xml),
+            'no category': xml.replace('<CATEGORY>LINEAR</CATEGORY>', ''),
+            'empty coefficient': xml.replace('</COMPU-DENOMINATOR>', '<V/></COMPU-DENOMINATOR>'),
+        }
+        for name, variant in variants.items():
+            with self.subTest(name):
+                signal = arxml.load_string(variant).messages[0].signals[0]
+                self.assertEqual((signal.scale, signal.offset), (0.5, 0.0))
+                self.assertEqual((signal.minimum, signal.maximum), (0.0, 63.5))
+                self.assertEqual(signal.unit, 'rpm')
+                self.assertIsNone(signal.choices)
+
+        no_limit = re.sub('<LOWER-LIMIT .*?</LOWER-LIMIT>', '<LOWER-LIMIT/>', xml)
+        signal = arxml.load_string(no_limit).messages[0].signals[0]
+        self.assertEqual((signal.minimum, signal.maximum), (None, 63.5))
+
+    def test_arxml_compu_methods_without_category(self):
+        def load_scaling(text):
+            return [(s.name, s.scale, s.offset, s.minimum, s.maximum, s.choices)
+                    for m in arxml.load_string(text).messages for s in m.signals]
+
+        xml = Path('tests/files/arxml/system-4.2.arxml').read_text(encoding='utf-8')
+        without_category = re.sub(
+            '<CATEGORY>(LINEAR|TEXTTABLE|SCALE_LINEAR_AND_TEXTTABLE)</CATEGORY>', '', xml)
+        self.assertNotEqual(without_category, xml)
+        self.assertEqual(load_scaling(without_category), load_scaling(xml))
+
     def test_arxml_rejects_multiple_linear_scales(self):
         xml = Path('tests/files/arxml/system-missing-rational-4.2.arxml').read_text(encoding='utf-8')
         xml = xml.replace('<COMPU-SCALES>', '<COMPU-SCALES><COMPU-SCALE/>')
@@ -7672,6 +7754,26 @@ BO_ 287 Message01: 1 Vector__XXX
         self.assertIn("'OPAQUE'", logs.output[0])
         self.assertEqual([(s.name, s.byte_order) for m in db.messages for s in m.signals],
                          [(s.name, s.byte_order) for m in reference.messages for s in m.signals])
+
+    def test_opaque_start_position_arxml(self):
+        # the position of an opaque signal is bit 0 of its first byte
+        xml = Path('tests/files/arxml/system-4.2.arxml').read_text(encoding='utf-8')
+        system, count = re.subn(
+            r'(?s)(/ISignal/message1_SeqCounter</I-SIGNAL-REF>\s*<PACKING-BYTE-ORDER>)MOST-SIGNIFICANT-BYTE-LAST',
+            r'\1OPAQUE', xml)
+        self.assertEqual(count, 1)
+        message = cantools.database.load_string(system, 'arxml').get_message_by_name('Message1')
+        signal = message.get_signal_by_name('message1_SeqCounter')
+        self.assertEqual((signal.start, signal.length, signal.byte_order), (7, 16, 'big_endian'))
+        self.assertEqual(message.decode(b'\x12\x34' + bytes(message.length - 2))[signal.name], 0x1234)
+
+        xml = Path('tests/files/arxml/ecu-extract-4.2.arxml').read_text(encoding='utf-8')
+        ecu_extract, count = re.subn(
+            r'(?s)(ComBitPosition</DEFINITION-REF>\s*<VALUE>16</VALUE>.{,900}?)LITTLE_ENDIAN',
+            r'\1OPAQUE', xml)
+        self.assertEqual(count, 1)
+        signal = cantools.database.load_string(ecu_extract, 'arxml').messages[0].signals[1]
+        self.assertEqual((signal.start, signal.length, signal.byte_order), (23, 32, 'big_endian'))
 
     def test_ecu_extract_missing_message_name(self):
         xml = Path('tests/files/arxml/ecu-extract-4.2.arxml').read_text(encoding='utf-8')
@@ -9288,6 +9390,40 @@ BA_ "SystemSignalLongSymbol" SG_ 100 {short_name} "{long_name}";
 
         diff = "\n".join(map(str, expected_db._differences(dumped_db)))
         self.assertTrue(len(diff) == 0, diff)
+
+    def test_node_comment_setter(self):
+        node = cantools.database.Node('ECU1')
+        self.assertIsNone(node.comment)
+        self.assertIsNone(node.comments)
+
+        node.comment = 'Main ECU'
+        self.assertEqual(node.comment, 'Main ECU')
+        self.assertEqual(node.comments, {None: 'Main ECU'})
+        self.assertEqual(repr(node), "node('ECU1', 'Main ECU')")
+        self.assertFalse(hasattr(node, '_comment'))
+
+        db = cantools.database.Database(nodes=[node])
+        self.assertIn('CM_ BU_ ECU1 "Main ECU";', db.as_dbc_string())
+
+        # Overwrite existing multilingual comments.
+        multi = cantools.database.Node(
+            'ECU2', {'EN': 'English', 'DE': 'Deutsch'}
+        )
+        multi.comment = 'Updated'
+        self.assertEqual(multi.comment, 'Updated')
+        self.assertEqual(multi.comments, {None: 'Updated'})
+
+        # Empty string is preserved as a comment.
+        node.comment = ''
+        self.assertEqual(node.comment, '')
+        self.assertEqual(node.comments, {None: ''})
+
+        # Setting None clears the comment.
+        node.comment = None
+        self.assertIsNone(node.comment)
+        self.assertIsNone(node.comments)
+        self.assertEqual(repr(node), "node('ECU1', None)")
+        self.assertNotIn('CM_ BU_ ECU1', db.as_dbc_string())
 
 # This file is not '__main__' when executed via 'python setup.py3
 # test'.

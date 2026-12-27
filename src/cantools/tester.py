@@ -1,5 +1,6 @@
 # The tester module.
 
+import logging
 import math
 import queue
 import time
@@ -12,6 +13,8 @@ from cantools.database.can.message import Message as MessageCls
 from cantools.database.can.message import SignalTreeType
 
 from .errors import Error
+
+LOGGER = logging.getLogger(__name__)
 
 
 class DecodedMessage:
@@ -102,10 +105,19 @@ class Listener(can.Listener):
         if not message.enabled:
             return
 
-        decoded = DecodedMessage(database_message.name,
-                                 database_message.decode(msg.data,
-                                                         message.decode_choices,
-                                                         message.scaling))
+        try:
+            signals = database_message.decode(msg.data,
+                                              message.decode_choices,
+                                              message.scaling)
+        except Error as e:
+            # An exception here would stop the notifier thread, after
+            # which no messages are received at all.
+            LOGGER.warning("Ignoring undecodable message '%s': %s",
+                           database_message.name,
+                           e)
+            return
+
+        decoded = DecodedMessage(database_message.name, signals)
 
         if self._on_message:
             self._on_message(decoded)
@@ -150,8 +162,7 @@ class Message(UserDict):
     def __setitem__(self, signal_name, value):
         if signal_name not in self._signal_names:
             raise KeyError(signal_name)
-        self.data[signal_name] = value
-        self._update_can_message()
+        self._set_signal_values({signal_name: value})
 
     def update(self, signals):
         s = dict(signals)
@@ -159,8 +170,19 @@ class Message(UserDict):
         if new_signal_names:
             raise KeyError(repr(new_signal_names))
 
-        self.data.update(s)
-        self._update_can_message()
+        self._set_signal_values(s)
+
+    def _set_signal_values(self, signals):
+        previous_values = self.data.copy()
+        self.data.update(signals)
+
+        try:
+            self._update_can_message()
+        except Exception:
+            # Keep the old values, as a value which cannot be encoded
+            # would make all later updates fail.
+            self.data = previous_values
+            raise
 
     def send(self, signals=None):
         if signals is not None:
@@ -464,7 +486,7 @@ class Tester:
 
     def enable(self, message_name):
         """Enable given message `message_name` and start sending it if its
-        periodic and the tester is running.
+        periodic, not sent by the DUT and the tester is running.
 
         >>> tester.enable('PeriodicMessage1')
 
@@ -472,6 +494,9 @@ class Tester:
 
         message = self._messages[message_name]
         message.enabled = True
+
+        if self._dut_name and self._dut_name in message.database.senders:
+            return
 
         if self._is_running and message.periodic:
             message.send_periodic_start()

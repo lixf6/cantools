@@ -114,6 +114,34 @@ class CanToolsTesterTest(unittest.TestCase):
         self.assertEqual(tester.messages['Message2'],
                          {'Signal1': 1, 'Signal2': 3, 'Signal3': 7})
 
+    def test_rejected_value_is_not_stored(self):
+        """Test that a value which cannot be encoded does not replace the old
+        one, so that other signals can still be modified afterwards.
+
+        """
+
+        signals = [
+            Signal('Limited', 0, 8, minimum=0, maximum=10),
+            Signal('Other', 8, 8)
+        ]
+        database = cantools.database.can.Database(
+            [Message(0x1, 'Message', 2, signals)])
+        can_bus = CanBus()
+        tester = cantools.tester.Tester(None, database, can_bus)
+        message = tester.messages['Message']
+
+        with self.assertRaises(cantools.database.EncodeError):
+            message['Limited'] = 11
+
+        with self.assertRaises(cantools.database.EncodeError):
+            message.update({'Limited': 11, 'Other': 1})
+
+        self.assertEqual(message, {'Limited': 0, 'Other': 0})
+
+        message['Other'] = 2
+        message.send()
+        self.assertEqual(can_bus.wait_for_send().data, b'\x00\x02')
+
     def test_enable_disable(self):
         """Test enable and disable functionality for a periodic message.
 
@@ -137,6 +165,23 @@ class CanToolsTesterTest(unittest.TestCase):
 
         tester.disable('PeriodicMessage1')
         can_bus.wait_for_periodic_stop()
+
+        tester.stop()
+
+    def test_enable_does_not_send_dut_message(self):
+        """Test that enabling a message which is sent by the DUT does not make
+        the tester send it.
+
+        """
+
+        tester, can_bus = setup_tester('Node1')
+
+        tester.start()
+        tester.disable('PeriodicMessage1')
+        tester.enable('PeriodicMessage1')
+
+        with self.assertRaises(Empty):
+            can_bus.wait_for_send_periodic(timeout=0.05)
 
         tester.stop()
 
@@ -405,6 +450,24 @@ class CanToolsTesterTest(unittest.TestCase):
         self.assertTrue(message_queue.empty())
 
         tester.stop()
+
+
+class UndecodableFrameTest(unittest.TestCase):
+
+    def test_reception_continues(self):
+        """Test that a frame which cannot be decoded is ignored, and that
+        later frames are still received.
+
+        """
+
+        tester, can_bus = setup_tester('Node1')
+
+        # Too short.
+        can_bus.input_message(can.Message(arbitration_id=0x101, is_extended_id=False, data=b'\x00'))
+        can_bus.input_message(can.Message(arbitration_id=0x101, is_extended_id=False, data=b'\x00\x01'))
+
+        self.assertEqual(tester.expect('Message1', timeout=2),
+                         {'Signal1': 0, 'Signal2': 1})
 
 
 class InitialValuesTest(unittest.TestCase):
