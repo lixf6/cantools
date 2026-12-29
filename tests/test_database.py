@@ -1077,6 +1077,205 @@ BA_DEF_ BO_ "VFrameFormat" ENUM "StandardCAN","ExtendedCAN","J1939PG";
         with self.assertRaises(KeyError):
             db.encode_message('Message1', {'Foo': 1}, strict=False)
 
+    def test_assert_signals_encodable_skips_unneeded_conversions(self):
+        scaled = Signal(
+            'Scaled',
+            0,
+            8,
+            conversion=BaseConversion.factory(scale=2, offset=10),
+            minimum=20,
+            maximum=60,
+        )
+        no_range = Signal(
+            'NoRange',
+            8,
+            8,
+            conversion=BaseConversion.factory(scale=2, offset=3),
+        )
+        enum_no_range = Signal(
+            'EnumNoRange',
+            16,
+            8,
+            conversion=BaseConversion.factory(choices={0: 'Off', 1: 'On'}),
+        )
+        enum_bounded = Signal(
+            'EnumBounded',
+            24,
+            8,
+            conversion=BaseConversion.factory(choices={0: 'Off', 1: 'On'}),
+            minimum=10,
+            maximum=20,
+        )
+        message = Message(1, 'Msg', 4, [scaled, no_range, enum_no_range, enum_bounded])
+
+        with (
+            unittest.mock.patch.object(
+                scaled.conversion,
+                'numeric_scaled_to_raw',
+                wraps=scaled.conversion.numeric_scaled_to_raw,
+            ) as bounded_scaled_to_raw,
+            unittest.mock.patch.object(
+                no_range.conversion,
+                'numeric_scaled_to_raw',
+                wraps=no_range.conversion.numeric_scaled_to_raw,
+            ) as no_range_scaled_to_raw,
+            unittest.mock.patch.object(
+                enum_no_range.conversion,
+                'numeric_scaled_to_raw',
+                wraps=enum_no_range.conversion.numeric_scaled_to_raw,
+            ) as enum_scaled_to_raw,
+            unittest.mock.patch.object(
+                enum_bounded.conversion,
+                'numeric_scaled_to_raw',
+                wraps=enum_bounded.conversion.numeric_scaled_to_raw,
+            ) as bounded_enum_scaled_to_raw,
+        ):
+            message.assert_signals_encodable(
+                {'Scaled': 30, 'NoRange': 5, 'EnumNoRange': 1, 'EnumBounded': 1},
+                scaling=True,
+            )
+            bounded_scaled_to_raw.assert_not_called()
+            no_range_scaled_to_raw.assert_not_called()
+            enum_scaled_to_raw.assert_not_called()
+            bounded_enum_scaled_to_raw.assert_called_once_with(1)
+
+        with (
+            unittest.mock.patch.object(
+                scaled.conversion,
+                'raw_to_scaled',
+                wraps=scaled.conversion.raw_to_scaled,
+            ) as bounded_raw_to_scaled,
+            unittest.mock.patch.object(
+                no_range.conversion,
+                'raw_to_scaled',
+                wraps=no_range.conversion.raw_to_scaled,
+            ) as no_range_raw_to_scaled,
+            unittest.mock.patch.object(
+                enum_no_range.conversion,
+                'raw_to_scaled',
+                wraps=enum_no_range.conversion.raw_to_scaled,
+            ) as enum_raw_to_scaled,
+            unittest.mock.patch.object(
+                enum_bounded.conversion,
+                'raw_to_scaled',
+                wraps=enum_bounded.conversion.raw_to_scaled,
+            ) as bounded_enum_raw_to_scaled,
+        ):
+            message.assert_signals_encodable(
+                {'Scaled': 10, 'NoRange': 5, 'EnumNoRange': 1, 'EnumBounded': 1},
+                scaling=False,
+            )
+            bounded_raw_to_scaled.assert_called_once()
+            no_range_raw_to_scaled.assert_not_called()
+            enum_raw_to_scaled.assert_not_called()
+            bounded_enum_raw_to_scaled.assert_not_called()
+
+    def test_assert_signals_encodable_rejects_non_finite_values(self):
+        conversions = [
+            (
+                'Unbounded',
+                Signal(
+                    'Unbounded',
+                    0,
+                    8,
+                    conversion=BaseConversion.factory(scale=2, offset=3),
+                ),
+            ),
+            (
+                'Bounded',
+                Signal(
+                    'Bounded',
+                    0,
+                    8,
+                    conversion=BaseConversion.factory(scale=2, offset=3),
+                    minimum=20,
+                    maximum=60,
+                ),
+            ),
+        ]
+
+        for name, signal in conversions:
+            message = Message(1, 'Msg', 1, [signal])
+
+            for value in (math.nan, math.inf, -math.inf):
+                for scaling in (True, False):
+                    with self.subTest(name=name, value=value, scaling=scaling):
+                        with self.assertRaises(EncodeError) as cm:
+                            message.assert_signals_encodable(
+                                {name: value},
+                                scaling=scaling,
+                            )
+
+                        self.assertEqual(
+                            str(cm.exception),
+                            f"Unable to encode signal '{name}' with value {value}, "
+                            f"as it does not fit into 8 bits.",
+                        )
+
+    def test_assert_signals_encodable_accepts_non_finite_float_values(self):
+        signal = Signal(
+            'Float',
+            0,
+            32,
+            conversion=BaseConversion.factory(is_float=True),
+        )
+        message = Message(1, 'Msg', 4, [signal])
+
+        for value in (math.nan, math.inf, -math.inf):
+            for scaling in (True, False):
+                with self.subTest(value=value, scaling=scaling):
+                    message.assert_signals_encodable(
+                        {'Float': value},
+                        scaling=scaling,
+                    )
+
+    def test_assert_container_encodable_rejects_non_finite_values(self):
+        contained = Message(
+            1,
+            'Contained',
+            1,
+            [Signal('Value', 0, 8)],
+            header_id=1,
+        )
+        container = Message(
+            2,
+            'Container',
+            8,
+            [],
+            contained_messages=[contained],
+        )
+
+        for value in (math.nan, math.inf, -math.inf):
+            for scaling in (True, False):
+                with self.subTest(value=value, scaling=scaling):
+                    with self.assertRaises(EncodeError) as cm:
+                        container.assert_container_encodable(
+                            [(contained, {'Value': value})],
+                            scaling=scaling,
+                        )
+
+                    self.assertEqual(
+                        str(cm.exception),
+                        f"Unable to encode signal 'Value' with value {value}, "
+                        f"as it does not fit into 8 bits.",
+                    )
+
+    def test_assert_signals_encodable_rejects_unknown_signals(self):
+        signal = Signal('Known', 0, 8)
+        message = Message(1, 'Msg', 1, [signal])
+
+        with self.assertRaises(EncodeError) as cm:
+            message.assert_signals_encodable(
+                {'Known': 1, 'Unknown': 2},
+                scaling=True,
+            )
+
+        self.assertEqual(
+            str(cm.exception),
+            'The following signals were specified but are not required to '
+            "encode the message:{'Unknown'}",
+        )
+
     def test_encode_unsupported_value_type(self):
         dbc = '''VERSION ""
 NS_ :
@@ -1150,6 +1349,88 @@ BO_ 100 Msg: 8 Node
                             str(cm.exception),
                             f"Unable to encode signal 'Bad' with value {value}, "
                             f"as it does not fit into {message.signals[0].length} bits.")
+
+    def test_encode_zero_scale_signal(self):
+        """A signal with a zero scale cannot be encoded with scaling, and
+        the EncodeError must name the zero scale as the reason instead of
+        claiming the value does not fit.
+
+        """
+
+        message = Message(1, 'Msg', 1, [
+            Signal('Bad', 0, 8,
+                   conversion=BaseConversion.factory(0, 10, None, False))
+        ])
+
+        for strict in (True, False):
+            with self.subTest(strict=strict):
+                with self.assertRaises(EncodeError) as cm:
+                    message.encode({'Bad': 10}, strict=strict)
+
+                self.assertEqual(
+                    str(cm.exception),
+                    "Unable to encode signal 'Bad' because its scale is zero.")
+
+        with self.assertRaises(EncodeError) as cm:
+            message.assert_signals_encodable({'Bad': 10}, scaling=True)
+
+        self.assertEqual(
+            str(cm.exception),
+            "Unable to encode signal 'Bad' because its scale is zero.")
+
+        # Without scaling the raw value is encoded as-is.
+        self.assertEqual(message.encode({'Bad': 1}, scaling=False), b'\x01')
+
+        # Bounds without choices must not skip the zero-scale check:
+        # an in-range value still cannot be encoded with scaling.
+        bounded_message = Message(1, 'Msg', 1, [
+            Signal('Bad', 0, 8, minimum=0, maximum=20,
+                   conversion=BaseConversion.factory(0, 10, None, False))
+        ])
+
+        with self.assertRaises(EncodeError) as cm:
+            bounded_message.assert_signals_encodable({'Bad': 10}, scaling=True)
+
+        self.assertEqual(
+            str(cm.exception),
+            "Unable to encode signal 'Bad' because its scale is zero.")
+
+        with self.assertRaises(EncodeError):
+            bounded_message.encode({'Bad': 10})
+
+    def test_encode_zero_scale_mux_and_choices(self):
+        mux_message = Message(1, 'Msg', 2, [
+            Signal('Mux', 0, 8, is_multiplexer=True,
+                   conversion=BaseConversion.factory(0, 0, None, False)),
+            Signal('Payload', 8, 8, multiplexer_ids=[1],
+                   multiplexer_signal='Mux')
+        ])
+
+        with self.assertRaises(EncodeError) as cm:
+            mux_message.encode({'Mux': 1, 'Payload': 1})
+
+        self.assertEqual(
+            str(cm.exception),
+            "Unable to encode signal 'Mux' because its scale is zero.")
+
+        # A named choice is a raw value and does not go through the
+        # scaled conversion, so it still encodes; an out-of-range choice
+        # is a bit-width error, not a zero-scale one.
+        choice_message = Message(1, 'Msg', 1, [
+            Signal('Sig', 0, 4,
+                   conversion=BaseConversion.factory(
+                       0, 0, {1: 'On', 999: 'OutOfRange'}, False))
+        ])
+
+        self.assertEqual(choice_message.encode({'Sig': 'On'}), b'\x01')
+
+        with self.assertRaises(EncodeError) as cm:
+            choice_message.encode({'Sig': 'OutOfRange'})
+
+        self.assertEqual(
+            str(cm.exception),
+            "Unable to encode signal 'Sig' with value OutOfRange, "
+            "as it does not fit into 4 bits.")
 
     def test_encode_value_that_does_not_fit_next_to_a_wide_signal(self):
         """Test that the signal is named if the message has a signal of more
@@ -2150,6 +2431,30 @@ BO_ 100 Msg: 2 Node
 
         self.assertEqual(db.messages[0].length, 8)
 
+    def test_kcd_attribute_whitespace(self):
+        db = cantools.database.load_string(
+            '<NetworkDefinition xmlns="http://kayak.2codeornot2code.org/1.0">'
+            '  <Bus name="Bus">'
+            '    <Message id="0x1" name=" Msg " format=" extended&#x9;"'
+            '             fd="&#xD;true " length=" auto ">'
+            '      <Signal name="Temp" offset="0" length="16" endianess=" big&#xA;">'
+            '        <Value type=" signed " unit=" degC "/>'
+            '      </Signal>'
+            '      <Signal name="Speed" offset="16" length="32">'
+            '        <Value type="single&#x9;"/>'
+            '      </Signal>'
+            '    </Message>'
+            '  </Bus>'
+            '</NetworkDefinition>', 'kcd')
+
+        message = db.get_message_by_name(' Msg ')
+        self.assertTrue(message.is_extended_frame)
+        self.assertTrue(message.is_fd)
+        self.assertEqual(message.length, 6)
+        self.assertEqual(message.decode(bytes.fromhex('ff fe 00 00 80 3f')),
+                         {'Temp': -2, 'Speed': 1.0})
+        self.assertEqual(message.get_signal_by_name('Temp').unit, ' degC ')
+
     def test_kcd_fd_message(self):
         """The fd attribute of a KCD message marks it as a CAN FD
         message.
@@ -2609,6 +2914,28 @@ Var="Wheel\"R" signed 8,8
         decoded = reloaded.get_message_by_name('Msg').decode(b'\x01\x01')
         self.assertEqual(str(decoded['"Door"']), 'Open')
         self.assertEqual(str(decoded['_Door_']), 'Locked')
+
+    def test_as_sym_enum_identifiers(self):
+        signals = [
+            Signal(name=name, start=8 * i, length=8,
+                   conversion=BaseConversion.factory(choices={1: choice}))
+            for i, (name, choice) in enumerate([('Gear-State', 'Park'),
+                                                ('Gear_State', 'Drive'),
+                                                ('12V', 'On'),
+                                                ('Door(FL)', 'Open'),
+                                                ('Gear.State', 'Reverse')])
+        ]
+        message = Message(frame_id=0x100, name='Msg', length=5, signals=signals)
+        db = cantools.database.Database(messages=[message])
+
+        sym = db.as_sym_string()
+        self.assertIn('Enum=Gear_StateE3(', sym)
+        reloaded = cantools.database.load_string(sym, 'sym')
+        decoded = reloaded.decode_message(0x100, b'\x01' * 5)
+        self.assertEqual({key: str(value) for key, value in decoded.items()},
+                         {'Gear-State': 'Park', 'Gear_State': 'Drive',
+                          '12V': 'On', 'Door(FL)': 'Open',
+                          'Gear.State': 'Reverse'})
 
     def test_as_sym_string_dbc_multiline_comment(self):
         db = cantools.database.load_file('tests/files/dbc/abs.dbc')
