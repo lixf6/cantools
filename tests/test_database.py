@@ -995,6 +995,64 @@ BA_DEF_ BO_ "VFrameFormat" ENUM "StandardCAN","ExtendedCAN","J1939PG";
         self.assertEqual(encoded, raw.to_bytes(8, 'little'))
         self.assertEqual(message.decode(encoded), {'Counter': raw * 3})
 
+    def test_encode_strict_large_integer_bounds(self):
+        db = cantools.database.load_file('tests/files/dbc/exact_integers.dbc')
+        counter = db.get_message_by_name('Counter')  # Count: [0, 2**64 - 2]
+        self.assertEqual(
+            counter.encode({'Count': 2**64 - 2}, strict=True),
+            (2**64 - 2).to_bytes(8, 'little'))
+        with self.assertRaises(cantools.database.EncodeError):
+            counter.encode({'Count': 2**64 - 1}, strict=True)
+        with self.assertRaisesRegex(cantools.database.EncodeError,
+                                    'smaller than or equal to'):
+            counter.encode({'Count': float(2**64 - 1)}, strict=True)
+
+        cases = [
+            # (is_signed, minimum, maximum, valid, too_low, too_high)
+            (False, 0, 2**53 + 1, 2**53 + 1, None, None),
+            (False, 2**64 - 2, 2**64 - 1, 2**64 - 2, None, None),
+            (False, 2**53 + 1, 2**53 + 2, 2**53 + 1, float(2**53), None),
+            (True, -(2**63) + 10, 2**63 - 10, -(2**63) + 10, -(2**63), 2**63 - 1),
+        ]
+        for is_signed, minimum, maximum, valid, too_low, too_high in cases:
+            with self.subTest(minimum=minimum, maximum=maximum):
+                signal = Signal('S', 0, 64, is_signed=is_signed,
+                                minimum=minimum, maximum=maximum)
+                message = Message(1, 'M', 8, [signal])
+                message.encode({'S': valid}, strict=True)
+                if too_low is not None:
+                    with self.assertRaises(cantools.database.EncodeError):
+                        message.encode({'S': too_low}, strict=True)
+                if too_high is not None:
+                    with self.assertRaises(cantools.database.EncodeError):
+                        message.encode({'S': too_high}, strict=True)
+
+        # Unscaled raw value whose scaled value falls just below a large bound.
+        linear = Message(1, 'M', 8, [
+            Signal('S', 0, 64, minimum=2**53 + 1, maximum=2**53 + 2,
+                   conversion=BaseConversion.factory(scale=2)),
+        ])
+        with self.assertRaises(cantools.database.EncodeError):
+            linear.encode({'S': 2**52}, scaling=False, strict=True)
+
+        # Large scale where tolerance >= 1 still avoids rounding the bound.
+        wide_scale = Message(1, 'M', 8, [
+            Signal('S', 0, 64, minimum=0, maximum=2**53,
+                   conversion=BaseConversion.factory(scale=3_000_000)),
+        ])
+        with self.assertRaises(cantools.database.EncodeError):
+            wide_scale.encode({'S': 2**53 + 4}, strict=True)
+
+        # Non-integer float tolerance still applies against integer bounds.
+        scaled = Message(1, 'M', 8, [
+            Signal('S', 0, 8, minimum=0, maximum=1,
+                   conversion=BaseConversion.factory(scale=0.1)),
+        ])
+        self.assertEqual(scaled.encode({'S': 1.00000005}, strict=True),
+                         b'\x0a\x00\x00\x00\x00\x00\x00\x00')
+        with self.assertRaises(cantools.database.EncodeError):
+            scaled.encode({'S': 1.0000002}, strict=True)
+
     def test_encode_decode_no_scaling(self):
         """Encode and decode a message without scaling the signal values.
 
@@ -2536,6 +2594,45 @@ BO_ 100 Msg: 2 Node
             '{http://kayak.2codeornot2code.org/1.0}NetworkDefinition, but '
             'got WrongRootElement."')
 
+    def test_kcd_unknown_node_ref(self):
+        # A Producer/Consumer NodeRef whose id is not declared by any
+        # Node element must not silently become a None sender/receiver
+        # (which later breaks dumping); it is a parse error instead.
+        for ref in ('<Producer><NodeRef id="99"/></Producer>',
+                    ('<Signal name="Signal1" offset="0" length="8">'
+                     '  <Consumer><NodeRef id="99"/></Consumer>'
+                     '</Signal>')):
+            with self.assertRaises(UnsupportedDatabaseFormatError) as cm:
+                cantools.database.load_string(
+                    '<NetworkDefinition '
+                    'xmlns="http://kayak.2codeornot2code.org/1.0">'
+                    '  <Node id="1" name="Node1"/>'
+                    '  <Bus name="Bus1">'
+                    '    <Message id="1" name="Message1" length="8">'
+                    f'      {ref}'
+                    '    </Message>'
+                    '  </Bus>'
+                    '</NetworkDefinition>',
+                    database_format='kcd')
+
+            self.assertEqual(
+                str(cm.exception),
+                'KCD: "NodeRef references unknown node id \'99\'."')
+
+        # Whitespace around a declared id still resolves to that node.
+        db = cantools.database.load_string(
+            '<NetworkDefinition '
+            'xmlns="http://kayak.2codeornot2code.org/1.0">'
+            '  <Node id=" 1 " name="Node1"/>'
+            '  <Bus name="Bus1">'
+            '    <Message id="1" name="Message1" length="8">'
+            '      <Producer><NodeRef id="1"/></Producer>'
+            '    </Message>'
+            '  </Bus>'
+            '</NetworkDefinition>',
+            database_format='kcd')
+        self.assertEqual(db.messages[0].senders, ['Node1'])
+
     def test_multiline_notes_kcd(self):
         # A Notes element may hold more than a single text node. Make sure
         # the whole note ends up in the comment instead of only the text
@@ -3735,6 +3832,47 @@ Var="Wheel\"R" signed 8,8
             database_format='sym')
 
         self.assertEqual(db.get_message_by_name('Msg').length, 8)
+
+    def test_sym_comments_in_header_and_message_blocks(self):
+        db = cantools.database.load_string(
+            'FormatVersion=6.0 // Do not edit this line!\n'
+            'Title="Comments" // header title\n'
+            '// before the first section\n'
+            '{ENUMS}\n'
+            '{SIGNALS}\n'
+            'Sig=a unsigned 8\n'
+            'Sig=b unsigned 8\n'
+            '{SENDRECEIVE}\n'
+            '[Plain] // message name\n'
+            'ID=100h\n'
+            'Type=Standard // frame type\n'
+            'Len=1// length\n'
+            'CycleTime=100 // milliseconds\n'
+            '//Sig=b 0\n'
+            'Sig=a 0 // signal reference\n'
+            '[Multiplexed]\n'
+            'ID=101h // message comment\n'
+            'Len=2\n'
+            'Mux=selector 0,8 1 // multiplexer comment\n'
+            '// Mux=ignored 0,8 7\n'
+            'Sig=a 8\n'
+            '// ID=102h Len=8 between branches\n'
+            '[Multiplexed]\n'
+            'Len=3\n'
+            'Mux=selector 0,8 2\n'
+            'Sig=b 16\n',
+            database_format='sym')
+
+        plain, multiplexed = db.messages
+        self.assertEqual((plain.name, plain.comment, plain.length, plain.cycle_time),
+                         ('Plain', None, 1, 100))
+        self.assertEqual([(sig.name, sig.comment, sig.multiplexer_ids) for sig in plain.signals],
+                         [('a', None, None)])
+        self.assertEqual((multiplexed.name, multiplexed.comment, multiplexed.length),
+                         ('Multiplexed', 'message comment', 3))
+        self.assertEqual(
+            [(sig.name, sig.comment, sig.multiplexer_ids) for sig in multiplexed.signals],
+            [('selector', 'multiplexer comment', None), ('a', None, [1]), ('b', None, [2])])
 
     def test_add_bad_sym_string(self):
         db = cantools.database.Database()
@@ -5211,6 +5349,24 @@ BA_ "GenMsgSendType" BO_ 1 "";
                                  allow_unknown_mux=True)
         self.assertEqual(sorted(decoded), ['S0', 'S1', 'S6', 'S7'])
         self.assertEqual(decoded['S1'], 1)
+
+    def test_dbc_undefined_range(self):
+        dbc = ('VERSION ""\n'
+               'BU_: Node\n'
+               'BO_ 1 Message: 1 Node\n'
+               ' SG_ Signal : 0|8@1+ (1,0) [{}] "" Node\n')
+
+        for signal_range in ('0|0', '0.0|0.0', '0|0.0', '0.00|0', '-0.0|0.0'):
+            with self.subTest(signal_range=signal_range):
+                db = cantools.database.load_string(dbc.format(signal_range), 'dbc')
+                signal = db.messages[0].signals[0]
+                self.assertIsNone(signal.minimum)
+                self.assertIsNone(signal.maximum)
+                self.assertEqual(db.encode_message('Message', {'Signal': 5}), b'\x05')
+
+        db = cantools.database.load_string(dbc.format('0.0|1.5'), 'dbc')
+        signal = db.messages[0].signals[0]
+        self.assertEqual((signal.minimum, signal.maximum), (0, 1.5))
 
     def test_multiplex_scaled_multiplexer_decode(self):
         # The multiplexer ids are raw values, so a multiplexer with an
